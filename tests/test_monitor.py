@@ -23,6 +23,10 @@ from astrbot_plugin_deepseek_status.entity.models import (
     StatusEvent,
 )
 
+SESSION_A = "napcat:GroupMessage:1"
+SESSION_B = "lark:FriendMessage:2"
+SESSION_C = "feishu:tenant:GroupMessage:3"
+
 
 def _config(**overrides: object) -> MonitorConfig:
     """构造默认配置，用例只改自己关心的字段。"""
@@ -81,11 +85,11 @@ class FakeContext:
     def __init__(self, fail_sessions: set[str] | None = None, result: bool = True) -> None:
         self.fail_sessions = fail_sessions or set()
         self.result = result
-        self.sent: list[tuple[str, str]] = []
+        self.sent: list[tuple[object, str]] = []
 
-    async def send_message(self, session: str, chain: FakeMessageChain) -> bool:
+    async def send_message(self, session: object, chain: FakeMessageChain) -> bool:
         # 指定会话直接返回 False，用来验证失败后继续
-        if session in self.fail_sessions:
+        if str(session) in self.fail_sessions:
             return False
         self.sent.append((session, chain.text))
         return self.result
@@ -112,11 +116,16 @@ class MonitorTestCase(unittest.IsolatedAsyncioTestCase):
         self.context = FakeContext()
         self.chain_patch = patch.object(monitor_module, "MessageChain", FakeMessageChain)
         self.chain_patch.start()
+        self.session_patch = patch.object(
+            monitor_module, "to_message_session", side_effect=lambda target: target
+        )
+        self.session_patch.start()
         self.sleep_patch = patch.object(monitor_module.asyncio, "sleep", new=AsyncMock())
         self.sleep = self.sleep_patch.start()
 
     def tearDown(self) -> None:
         self.sleep_patch.stop()
+        self.session_patch.stop()
         self.chain_patch.stop()
         self.conn.close()
         self.temp_dir.cleanup()
@@ -144,7 +153,7 @@ class TickTest(MonitorTestCase):
 
     async def test_change_writes_records_and_notifies(self):
         """状态变化与新事件各写一行，合成一条消息推给启用订阅。"""
-        create(self.conn, "s1", "", True)
+        create(self.conn, SESSION_A, "", True)
         monitor = self.make_monitor()
         monitor.next_snapshot = _snapshot(_event(1, "investigating"))
         await monitor._tick()
@@ -167,7 +176,7 @@ class TickTest(MonitorTestCase):
 
     async def test_record_failure_keeps_partial_rows_and_skips_push(self):
         """第 2 条记录失败时第 1 条保留，本轮不推送、快照不替换。"""
-        create(self.conn, "s1", "", True)
+        create(self.conn, SESSION_A, "", True)
         monitor = self.make_monitor()
         baseline = _snapshot(_event(1, "investigating"))
         monitor.next_snapshot = baseline
@@ -192,7 +201,7 @@ class TickTest(MonitorTestCase):
 
     async def test_notify_disabled_still_records(self):
         """通知关闭时变更记录照写，只是不推送。"""
-        create(self.conn, "s1", "", True)
+        create(self.conn, SESSION_A, "", True)
         monitor = self.make_monitor(notify_enabled=False)
         monitor.next_snapshot = _snapshot(_event(1, "investigating"))
         await monitor._tick()
@@ -236,32 +245,35 @@ class DispatchTest(MonitorTestCase):
 
     async def test_sends_to_each_enabled_subscription(self):
         """两个启用订阅各发一次，中间等 1 秒。"""
-        create(self.conn, "s1", "", True)
-        create(self.conn, "s2", "", True)
-        create(self.conn, "s3", "", False)
+        create(self.conn, SESSION_A, "", True)
+        create(self.conn, SESSION_C, "", True)
+        create(self.conn, SESSION_B, "", False)
         monitor = self.make_monitor()
         notification = Notification(NOTIFY_CHANGES, "changes:1", "正文")
         await monitor._dispatch(notification)
-        self.assertEqual([session for session, _ in self.context.sent], ["s1", "s2"])
+        self.assertEqual(
+            [str(session) for session, _ in self.context.sent],
+            [SESSION_A, SESSION_C],
+        )
         self.assertEqual(self.count("push_records"), 2)
         self.assertEqual(self.sleep.await_count, 1)
 
     async def test_failed_session_continues(self):
         """某个会话返回 False 时记失败，继续下一个会话。"""
-        create(self.conn, "s1", "", True)
-        create(self.conn, "s2", "", True)
-        self.context.fail_sessions = {"s1"}
+        create(self.conn, SESSION_A, "", True)
+        create(self.conn, SESSION_C, "", True)
+        self.context.fail_sessions = {SESSION_A}
         monitor = self.make_monitor()
         await monitor._dispatch(Notification(NOTIFY_CHANGES, "changes:1", "正文"))
         rows = self.conn.execute(
             "SELECT session, result FROM push_records ORDER BY session"
         ).fetchall()
-        self.assertEqual((rows[0]["session"], rows[0]["result"]), ("s1", "failed"))
-        self.assertEqual((rows[1]["session"], rows[1]["result"]), ("s2", "ok"))
+        results = {row["session"]: row["result"] for row in rows}
+        self.assertEqual(results, {SESSION_A: "failed", SESSION_C: "ok"})
 
     async def test_no_enabled_subscription_sends_nothing(self):
         """没有启用订阅时不发送、不写记录、也不等待。"""
-        create(self.conn, "s1", "", False)
+        create(self.conn, SESSION_A, "", False)
         monitor = self.make_monitor()
         await monitor._dispatch(Notification(NOTIFY_CHANGES, "changes:1", "正文"))
         self.assertEqual(self.context.sent, [])
@@ -275,7 +287,7 @@ class PushSummaryTest(MonitorTestCase):
     async def test_notify_disabled_skips_query(self):
         """全局通知关闭时只开订阅，不查也不推，返回 True。"""
         monitor = self.make_monitor(notify_enabled=False)
-        self.assertTrue(await monitor.push_summary("s1"))
+        self.assertTrue(await monitor.push_summary(SESSION_A))
         self.assertEqual(self.context.sent, [])
         self.assertEqual(self.count("push_records"), 0)
         self.assertIsNone(monitor.snapshot())
@@ -284,7 +296,7 @@ class PushSummaryTest(MonitorTestCase):
         """主动查询失败返回 False，不写推送记录，基线不变。"""
         monitor = self.make_monitor()
         monitor.next_snapshot = None
-        self.assertFalse(await monitor.push_summary("s1"))
+        self.assertFalse(await monitor.push_summary(SESSION_A))
         self.assertEqual(self.count("push_records"), 0)
         self.assertIsNone(monitor.snapshot())
 
@@ -292,29 +304,21 @@ class PushSummaryTest(MonitorTestCase):
         """查询成功就发摘要并写 summary 记录，但不替换监控基线。"""
         monitor = self.make_monitor()
         monitor.next_snapshot = _snapshot()
-        self.assertTrue(await monitor.push_summary("s1"))
-        self.assertEqual(self.context.sent[0][0], "s1")
-        self.assertIn("本群", self.context.sent[0][1])
+        self.assertTrue(await monitor.push_summary(SESSION_A))
+        self.assertEqual(str(self.context.sent[0][0]), SESSION_A)
+        self.assertIn("本会话", self.context.sent[0][1])
         row = self.conn.execute(
             "SELECT notify_type, result FROM push_records"
         ).fetchone()
         self.assertEqual((row["notify_type"], row["result"]), (NOTIFY_SUMMARY, "ok"))
         self.assertIsNone(monitor.snapshot())
 
-    async def test_group_session_uses_benqun(self):
-        """群会话的确认消息用“本群”。"""
-        monitor = self.make_monitor()
-        monitor.next_snapshot = _snapshot()
-        self.assertTrue(await monitor.push_summary("aiocqhttp:GroupMessage:1"))
-        self.assertIn("本群", self.context.sent[0][1])
-        self.assertNotIn("本会话", self.context.sent[0][1])
-
     async def test_send_failure_returns_false(self):
         """摘要发送失败返回 False，并写 failed 记录。"""
         self.context.result = False
         monitor = self.make_monitor()
         monitor.next_snapshot = _snapshot()
-        self.assertFalse(await monitor.push_summary("s1"))
+        self.assertFalse(await monitor.push_summary(SESSION_A))
         row = self.conn.execute("SELECT result FROM push_records").fetchone()
         self.assertEqual(row["result"], "failed")
 

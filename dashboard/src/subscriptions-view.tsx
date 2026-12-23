@@ -1,4 +1,4 @@
-// 订阅管理：只支持 aiocqhttp 群聊；填群号后可拉取群名填入备注。
+// 订阅管理：通过完整 AstrBot 会话 ID 管理任意平台的主动推送目标。
 import {
   Button,
   Card,
@@ -16,11 +16,11 @@ import type { TableProps } from "antd";
 import { useEffect, useState } from "react";
 
 import { formatTime } from "./api";
-import type { GroupNameResponse, Subscription, SubscriptionsResponse } from "./api";
+import type { Subscription, SubscriptionsResponse } from "./api";
 import { apiGet, apiPost } from "./bridge";
 
 type FormValues = {
-  group_id: string;
+  session: string;
   note: string;
   enabled: boolean;
 };
@@ -37,7 +37,6 @@ export default function SubscriptionsView() {
   const [editing, setEditing] = useState<Subscription | null>(null);
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
-  const [nameLoading, setNameLoading] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -58,36 +57,18 @@ export default function SubscriptionsView() {
   function openCreate() {
     setEditing(null);
     form.resetFields();
-    form.setFieldsValue({ group_id: "", note: "", enabled: true });
+    form.setFieldsValue({ session: "", note: "", enabled: true });
     setModalOpen(true);
   }
 
   function openEdit(record: Subscription) {
     setEditing(record);
     form.setFieldsValue({
-      group_id: record.group_id,
+      session: record.session,
       note: record.note,
       enabled: record.enabled,
     });
     setModalOpen(true);
-  }
-
-  async function fetchGroupName() {
-    const groupId = String(form.getFieldValue("group_id") ?? "").trim();
-    if (!groupId) {
-      message.warning("先填群号");
-      return;
-    }
-    setNameLoading(true);
-    try {
-      const data = await apiGet<GroupNameResponse>("group-name", { group_id: groupId });
-      form.setFieldsValue({ note: data.group_name });
-      message.success("已填入群名");
-    } catch (error) {
-      message.error(errorText(error));
-    } finally {
-      setNameLoading(false);
-    }
   }
 
   async function submit() {
@@ -114,7 +95,7 @@ export default function SubscriptionsView() {
     setTogglingId(record.id);
     try {
       await apiPost(`subscriptions/${record.id}/update`, {
-        group_id: record.group_id,
+        session: record.session,
         note: record.note,
         enabled: checked,
       });
@@ -141,12 +122,16 @@ export default function SubscriptionsView() {
   const columns: TableProps<Subscription>["columns"] = [
     { title: "ID", dataIndex: "id", width: 64 },
     {
-      title: "群号",
-      dataIndex: "group_id",
-      render: (value: string) => (
-        <Typography.Text code copyable>
-          {value}
-        </Typography.Text>
+      title: "会话",
+      dataIndex: "display_name",
+      width: 360,
+      render: (_: string, record: Subscription) => (
+        <Space direction="vertical" size={0}>
+          <Typography.Text strong>{record.display_name || record.session}</Typography.Text>
+          <Typography.Text className="session-id" type="secondary" copyable>
+            {record.session}
+          </Typography.Text>
+        </Space>
       ),
     },
     { title: "备注", dataIndex: "note", render: (value: string) => value || "-" },
@@ -202,7 +187,7 @@ export default function SubscriptionsView() {
           dataSource={items}
           loading={loading}
           pagination={false}
-          scroll={{ x: 900 }}
+          scroll={{ x: 1100 }}
         />
       </Card>
       <Modal
@@ -214,28 +199,15 @@ export default function SubscriptionsView() {
       >
         <Form form={form} layout="vertical">
           <Form.Item
-            label="群号"
-            required
-            extra="只填群号；完整会话标识由后端拼接，私聊不支持。"
+            label="AstrBot 会话 ID"
+            name="session"
+            rules={[{ required: true, message: "填完整会话 ID" }]}
+            extra="粘贴完整会话 ID，例如 napcat:GroupMessage:123456 或 lark:FriendMessage:ou_xxx。"
           >
-            <Space.Compact style={{ width: "100%" }}>
-              <Form.Item
-                name="group_id"
-                noStyle
-                rules={[
-                  { required: true, message: "填群号" },
-                  { pattern: /^\d+$/, message: "群号只能是数字" },
-                ]}
-              >
-                <Input placeholder="例如 123456" />
-              </Form.Item>
-              <Button onClick={() => void fetchGroupName()} loading={nameLoading}>
-                拉取群名
-              </Button>
-            </Space.Compact>
+            <Input placeholder="实例ID:消息类型:会话ID" />
           </Form.Item>
           <Form.Item name="note" label="备注">
-            <Input placeholder="可手动改，或点“拉取群名”自动填" />
+            <Input placeholder="用于在页面上辨认这个会话" />
           </Form.Item>
           <Form.Item name="enabled" label="启用" valuePropName="checked">
             <Switch />

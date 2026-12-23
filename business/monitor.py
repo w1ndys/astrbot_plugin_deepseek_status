@@ -12,6 +12,7 @@ from ..entity.models import MonitorConfig, Notification, Snapshot
 from .collector import CollectorError, fetch_summary_active
 from .detector import changes_key, detect_event_changes
 from .parser_api import parse_snapshot
+from .session import parse_session, to_message_session
 from .text import render_changes, render_summary, resolve_timezone
 
 if TYPE_CHECKING:
@@ -159,7 +160,9 @@ class Monitor:
             sent += 1
             chain = MessageChain().message(notification.message)
             try:
-                ok = await self.context.send_message(subscription.session, chain)
+                target = parse_session(subscription.session)
+                session = to_message_session(target)
+                ok = await self.context.send_message(session, chain)
                 # 返回 False 表示没有找到匹配的平台，也算失败
                 error = "" if ok else "未找到匹配的平台"
             except Exception as exc:
@@ -196,13 +199,15 @@ class Monitor:
         if snapshot is None:
             return False
         message = render_summary(snapshot, self._tz)
-        # 产品只支持群聊，确认消息固定说“本群”
-        prefix = "DeepSeek 状态监控已开启，若 DeepSeek 官方状态变更，会推送到本群"
+        # 订阅可来自任意平台，确认消息统一说“本会话”
+        prefix = "DeepSeek 状态监控已开启，若 DeepSeek 官方状态变更，会推送到本会话"
         message = f"{prefix}\n{message}"
         dedup_key = f"summary:{snapshot.fetched_at}"
         try:
             chain = MessageChain().message(message)
-            ok = await self.context.send_message(session, chain)
+            target = parse_session(session)
+            message_session = to_message_session(target)
+            ok = await self.context.send_message(message_session, chain)
             error = "" if ok else "未找到匹配的平台"
         except Exception as exc:
             # 会话非法或平台发送失败都算这一条失败，原文留给推送记录

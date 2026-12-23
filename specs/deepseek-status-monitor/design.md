@@ -113,6 +113,7 @@ graph TD
 - `StatusEvent`：`change_id: int`、`change_type: str`、`title: str`、`status: str`、`link: str`。
 - `Snapshot`：`status: str`（`normal` / `abnormal`，按过滤已结束事件后计算）、`events: list[StatusEvent]`（保留全部事件，含已结束的）、`fetched_at: str`（UTC ISO8601 带 `Z`）。
 - `Subscription`：`id: int`、`session: str`、`note: str`、`enabled: bool`、`created_at: str`、`updated_at: str`。
+- `SessionTarget`：`platform_id: str`、`message_type: str`、`session_id: str`；把完整 `unified_msg_origin` 按消息类型标记拆开，允许实例 ID 与会话 ID 自身含冒号。
 - `Notification`：`notify_type: str`、`dedup_key: str`、`message: str`。
 - `MonitorConfig`：`enabled: bool`、`poll_interval_seconds: int`、`notify_enabled: bool`、`history_retention_days: int`、`display_timezone: str`；由入口层从原始配置转换后注入 `Monitor`。
 
@@ -172,6 +173,12 @@ graph TD
 - `def render_status_reply(snapshot: Snapshot | None, tz: ZoneInfo) -> str`：命令回复；快照为空时回复暂无数据。
 - `def render_help(command_name: str) -> str`：命令用法，使用实际触发的指令名。
 
+`business/session.py`
+
+- `def parse_session(value: str) -> SessionTarget`：解析完整 AstrBot 会话 ID；支持 `GroupMessage`、`FriendMessage`、`OtherMessage`，格式不符时抛 `ValueError`。
+- `def resolve_display_name(session, user_alias, auto_name) -> str`：按 AstrBot 的展示名优先级返回 `user_alias > auto_name > session`。
+- `def to_message_session(target: SessionTarget) -> MessageSession`：构造 AstrBot 消息会话对象，避免再次按冒号拆字符串。
+
 `business/monitor.py`
 
 - `class Monitor`：持有 `conn`、`config`、`context`、内存快照。
@@ -179,15 +186,15 @@ graph TD
 - `async def run(self) -> None`：循环调用 `_tick`，单轮异常只记日志。
 - `async def _tick(self) -> None`：采集 → 事件差分 → 写变更记录 → 推送 → 清理。
 - `async def _collect(self) -> Snapshot | None`：调采集与解析；`CollectorError` / `ValueError` 分别记「请求失败」/「接口结构异常」，返回 `None`。
-- `async def _dispatch(self, notification: Notification) -> None`：给每个启用订阅推送这一条通知，相邻两条间隔 1 秒；单条失败记日志后继续，不重试。
-- `async def push_summary(self, session: str) -> bool`：订阅建立或启用后主动查一次，推“DeepSeek 状态监控已开启…”前缀 + 当前状态；产品只支持群聊，固定说“本群”。
+- `async def _dispatch(self, notification: Notification) -> None`：把完整会话 ID 解析成 `MessageSession` 后经 `context.send_message()` 推送；相邻两条间隔 1 秒，单条失败记日志后继续，不重试。
+- `async def push_summary(self, session: str) -> bool`：订阅建立或启用后主动查一次，推“DeepSeek 状态监控已开启…”前缀 + 当前状态；统一称“本会话”。
 - `def snapshot(self) -> Snapshot | None`：供命令与页面读取。
 
 ### 入口层 `main.py`
 
 - `class Plugin(Star)`：`__init__` 打开数据库、注册全部路由、注册命令、创建 `Monitor`；`initialize()` 启动；`terminate()` 停止并关连接。
-- 平台发现：`_onebot_platform` 用 `bot.call_action` 识别 OneBot 实例，不按平台名写死；`_normalize_session` 把 UMO 前缀改成 `meta().id`，启动时迁移旧订阅，兼容 `aiocqhttp` 前缀与 `napcat` 等自定义实例 id。
-- `async def dsstatus(self, event, sub: str = "")`：会话内命令；只处理群聊，私聊直接忽略并 `stop_event()`；`sub` 取「开 / 关 / 帮助」。帮助与未知子命令的文案用 `event.message_str` 首个 token 作为实际指令名。每个分支结束都调用 `event.stop_event()`，阻止继续进入 LLM；开启时备注为空会拉群名写入订阅。
+- 会话来源：直接使用 `event.unified_msg_origin` 并保存完整字符串，不再探测或改写 OneBot 平台 ID；群聊、私聊及其他 AstrBot 会话统一处理。
+- `async def dsstatus(self, event, sub: str = "")`：会话内命令；`sub` 取「开 / 关 / 帮助」。帮助与未知子命令的文案用 `event.message_str` 首个 token 作为实际指令名。每个分支结束都调用 `event.stop_event()`，阻止继续进入 LLM。
 - Web API 路由：
 
 | 方法 | 路由 | 处理函数 | 说明 |
@@ -200,9 +207,10 @@ graph TD
 | POST | `/{PLUGIN}/subscriptions/<sub_id>/update` | `page_update_subscription` | 编辑订阅 |
 | POST | `/{PLUGIN}/subscriptions/<sub_id>/delete` | `page_delete_subscription` | 删除订阅 |
 | GET | `/{PLUGIN}/history` | `page_list_changes` | 变更记录分页 |
-| GET | `/{PLUGIN}/group-name` | `page_get_group_name` | 按群号取群名 |
 
 > 页面 bridge 只提供 `apiGet` / `apiPost`，所以写操作统一用 POST；不能注册 PUT / DELETE 后指望自定义页面调用。
+
+订阅列表通过 `context.get_db().get_umo_aliases(sessions)` 一次批量读取 AstrBot 的会话别名，返回 `display_name`；该值是收到消息时记录的跨平台名称，不调用任何 OneBot 或平台专用接口。读取失败时回退为完整会话 ID。
 
 ### 前端 `dashboard/` 与 `views/status/`
 

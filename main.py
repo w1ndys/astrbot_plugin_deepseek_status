@@ -7,6 +7,7 @@ from astrbot.api.star import Context, Star
 from astrbot.api.web import error_response, json_response, request
 
 from .business.monitor import Monitor
+from .business.session import parse_session, resolve_display_name
 from .business.text import render_help, render_status_reply, resolve_timezone
 from .data.db import connect, get_db_path, init_db
 from .data.history_store import list_changes
@@ -40,8 +41,6 @@ class Plugin(Star):
         # 数据库文件在插件数据目录；连接只在这里开一次
         self.conn = connect(get_db_path())
         init_db(self.conn)
-        # 旧库里的会话前缀可能是适配器名；按当前平台 id 迁移
-        self._migrate_sessions()
         # 原始 dict 只在这里转成 dataclass，业务层不碰配置键名
         self.monitor = Monitor(
             self.conn,
@@ -55,66 +54,6 @@ class Plugin(Star):
             context,
         )
         self._register_routes()
-
-    def _onebot_platform(self):
-        """找当前 OneBot 平台实例；平台 id 可自定义（如 napcat），不能按名字写死。"""
-        platform = self.context.get_platform("aiocqhttp")
-        if platform is not None:
-            return platform
-        manager = getattr(self.context, "platform_manager", None)
-        for item in getattr(manager, "platform_insts", []):
-            bot = getattr(item, "bot", None)
-            # OneBot 适配器的 bot 都有 call_action；用它识别，不依赖平台名
-            if bot is not None and hasattr(bot, "call_action"):
-                return item
-        return None
-
-    def _normalize_session(self, session: str) -> str:
-        """把 UMO 前缀改成平台实例 id；兼容历史 aiocqhttp 前缀。"""
-        platform = self._onebot_platform()
-        if platform is None:
-            return session
-        parts = session.split(":", 2)
-        if len(parts) != 3:
-            return session
-        return f"{platform.meta().id}:{parts[1]}:{parts[2]}"
-
-    def _migrate_sessions(self) -> None:
-        """启动时把已有订阅的会话前缀迁移到当前平台 id。"""
-        platform = self._onebot_platform()
-        if platform is None:
-            return
-        platform_id = platform.meta().id
-        for subscription in list_subscriptions(self.conn):
-            parts = subscription.session.split(":", 2)
-            if len(parts) != 3:
-                continue
-            session = f"{platform_id}:{parts[1]}:{parts[2]}"
-            if session != subscription.session:
-                update(
-                    self.conn,
-                    subscription.id,
-                    session,
-                    subscription.note,
-                    subscription.enabled,
-                )
-
-    async def _fetch_group_name(self, group_id: str) -> str | None:
-        """按群号取群名；平台缺失或接口失败返回 None。"""
-        platform = self._onebot_platform()
-        if platform is None:
-            return None
-        try:
-            info = await platform.bot.call_action(
-                "get_group_info", group_id=int(group_id)
-            )
-        except Exception:
-            return None
-        if isinstance(info, dict):
-            name = info.get("group_name")
-            if name:
-                return str(name)
-        return None
 
     async def initialize(self) -> None:
         """插件加载后启动轮询；总开关关闭时 start 不建任务。"""
@@ -136,31 +75,19 @@ class Plugin(Star):
         """查状态、开/关本会话通知、显示帮助。"""
         # 指令名可能被 AstrBot 指令管理改过，帮助用实际触发的首个 token
         command_name = event.message_str.strip().split(maxsplit=1)[0] or COMMAND_NAME
-        raw_session = event.unified_msg_origin
-        # 产品只支持群聊；私聊直接忽略，也不让消息继续进 LLM
-        if ":GroupMessage:" not in raw_session:
+        try:
+            target = parse_session(event.unified_msg_origin)
+        except ValueError:
+            # 宿主没给出合法会话 ID 时不能订阅，也不继续交给 LLM
             event.stop_event()
             return
-        # 平台 id 可能不是 aiocqhttp（如 napcat），统一改写成实例 id
-        session = self._normalize_session(raw_session)
+        session = str(target)
         if sub == SUBCOMMAND_HELP:
             yield event.plain_result(render_help(command_name))
             event.stop_event()
             return
         if sub == SUBCOMMAND_ON:
-            subscription, _ = enable_session(self.conn, session, "")
-            # 命令开启也补群名：备注为空时拉一次，写进订阅表
-            if not subscription.note:
-                group_id = session.split(":", 2)[2]
-                name = await self._fetch_group_name(group_id)
-                if name:
-                    update(
-                        self.conn,
-                        subscription.id,
-                        session,
-                        name,
-                        subscription.enabled,
-                    )
+            enable_session(self.conn, session, "")
             # 全局监控或全局通知关闭时只写订阅，不查也不推
             if not self.monitor.config.enabled or not self.monitor.config.notify_enabled:
                 yield event.plain_result("已开启，全局通知关闭，暂不推送。")
@@ -177,9 +104,9 @@ class Plugin(Star):
         if sub == SUBCOMMAND_OFF:
             # 关成功与从没订阅过给不同提示，避免用户以为操作生效
             if disable_session(self.conn, session):
-                yield event.plain_result("已关闭本群通知。")
+                yield event.plain_result("已关闭本会话通知。")
             else:
-                yield event.plain_result("本群还没有订阅。")
+                yield event.plain_result("本会话还没有订阅。")
             event.stop_event()
             return
         # 不带子命令就是查状态；监控总开关关掉时明确提示
@@ -286,18 +213,18 @@ class Plugin(Star):
         )
 
     async def page_list_subscriptions(self):
-        """返回全部群订阅（含停用），按创建顺序给页面改开关。"""
+        """返回全部会话订阅（含停用），按创建顺序给页面改开关。"""
         subscriptions = list_subscriptions(self.conn)
+        names = await self._load_session_names(
+            [subscription.session for subscription in subscriptions]
+        )
         items = []
         for subscription in subscriptions:
-            parts = subscription.session.split(":", 2)
-            # 产品只支持群聊；历史私聊记录不展示
-            if len(parts) != 3 or parts[1] != "GroupMessage":
-                continue
             items.append(
                 {
                     "id": subscription.id,
-                    "group_id": parts[2],
+                    "session": subscription.session,
+                    "display_name": names.get(subscription.session, subscription.session),
                     "note": subscription.note,
                     "enabled": subscription.enabled,
                     "created_at": subscription.created_at,
@@ -306,26 +233,43 @@ class Plugin(Star):
             )
         return json_response({"subscriptions": items})
 
+    async def _load_session_names(self, sessions: list[str]) -> dict[str, str]:
+        """批量读取 AstrBot 的 UMO 别名；不可用时全部回退到会话 ID。"""
+        names = {session: session for session in sessions}
+        # 没有订阅时不需要查询宿主数据库
+        if not sessions:
+            return names
+        try:
+            aliases = await self.context.get_db().get_umo_aliases(sessions)
+        except Exception:
+            # 名称只用于展示，读取失败不能阻断订阅管理页
+            self.logger.warning("读取会话展示名失败，回退到完整会话 ID")
+            return names
+        for alias in aliases:
+            names[alias.umo] = resolve_display_name(
+                alias.umo,
+                alias.user_alias,
+                alias.auto_name,
+            )
+        return names
+
     async def page_create_subscription(self):
-        """页面新增群订阅；群号重复时返回 400。"""
+        """页面新增会话订阅；会话 ID 非法或重复时返回 400。"""
         payload = await request.json(default={})
         # 请求体必须是对象，数组或字符串没法按字段校验
         if not isinstance(payload, dict):
             return error_response("请求体必须是 JSON 对象")
-        group_id = payload.get("group_id", "")
+        session_value = payload.get("session", "")
         note = payload.get("note", "")
         enabled = payload.get("enabled", True)
-        # 产品只支持群聊，页面只填群号；完整 UMO 由后端拼
-        if not isinstance(group_id, str) or not group_id.strip().isdigit():
-            return error_response("group_id 必须是纯数字群号")
+        try:
+            session = str(parse_session(session_value))
+        except ValueError as exc:
+            return error_response(str(exc))
         if not isinstance(note, str):
             return error_response("note 必须是字符串")
         if not isinstance(enabled, bool):
             return error_response("enabled 必须是布尔值")
-        platform = self._onebot_platform()
-        if platform is None:
-            return error_response("未找到 OneBot 平台")
-        session = f"{platform.meta().id}:GroupMessage:{group_id.strip()}"
         ok, reason = create(self.conn, session, note, enabled)
         if not ok:
             return error_response(reason or "新增订阅失败")
@@ -336,7 +280,7 @@ class Plugin(Star):
         return json_response({"created": True, "summary_pushed": pushed})
 
     async def page_update_subscription(self, sub_id: str):
-        """页面编辑群号、备注与开关；群号变化或停用改启用时补推摘要。"""
+        """页面编辑会话 ID、备注与开关；目标变化或停用改启用时补推摘要。"""
         try:
             target_id = int(sub_id)
         except ValueError:
@@ -350,25 +294,21 @@ class Plugin(Star):
         # 记录被别处删掉时明确 404，页面应刷新列表
         if current is None:
             return error_response("订阅不存在", status_code=404)
-        current_parts = current.session.split(":", 2)
-        default_group = current_parts[2] if len(current_parts) == 3 else ""
-        group_id = payload.get("group_id", default_group)
+        session_value = payload.get("session", current.session)
         note = payload.get("note", current.note)
         enabled = payload.get("enabled", current.enabled)
-        if not isinstance(group_id, str) or not group_id.strip().isdigit():
-            return error_response("group_id 必须是纯数字群号")
+        try:
+            session = str(parse_session(session_value))
+        except ValueError as exc:
+            return error_response(str(exc))
         if not isinstance(note, str):
             return error_response("note 必须是字符串")
         if not isinstance(enabled, bool):
             return error_response("enabled 必须是布尔值")
-        platform = self._onebot_platform()
-        if platform is None:
-            return error_response("未找到 OneBot 平台")
-        session = f"{platform.meta().id}:GroupMessage:{group_id.strip()}"
         if not update(self.conn, target_id, session, note, enabled):
             return error_response("订阅不存在", status_code=404)
         pushed = False
-        # 群号变化或“停用 → 启用”时，给新目标补推一次确认摘要
+        # 会话变化或“停用 → 启用”时，给新目标补推一次确认摘要
         if (
             enabled
             and (not current.enabled or current.session != session)
@@ -407,16 +347,6 @@ class Plugin(Star):
             {"changes": rows, "total": total, "page": page, "size": size}
         )
 
-    async def page_get_group_name(self):
-        """按群号取群名，供页面填入备注。"""
-        group_id = request.query.get("group_id", "")
-        if not isinstance(group_id, str) or not group_id.strip().isdigit():
-            return error_response("group_id 必须是纯数字群号")
-        name = await self._fetch_group_name(group_id.strip())
-        if name is None:
-            return error_response("拉取群名失败或没有取到群名")
-        return json_response({"group_name": name})
-
     def _register_routes(self) -> None:
         """注册三个 Tab 用到的全部 Web API；路径参数用 <sub_id>。"""
         routes = [
@@ -438,7 +368,6 @@ class Plugin(Star):
                 "删除订阅",
             ),
             ("history", self.page_list_changes, ["GET"], "列出变更记录"),
-            ("group-name", self.page_get_group_name, ["GET"], "按群号取群名"),
         ]
         for suffix, handler, methods, desc in routes:
             self.context.register_web_api(
