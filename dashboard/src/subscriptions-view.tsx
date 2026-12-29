@@ -21,7 +21,6 @@ import { apiGet, apiPost } from "./bridge";
 
 type FormValues = {
   session: string;
-  note: string;
   enabled: boolean;
 };
 
@@ -57,7 +56,7 @@ export default function SubscriptionsView() {
   function openCreate() {
     setEditing(null);
     form.resetFields();
-    form.setFieldsValue({ session: "", note: "", enabled: true });
+    form.setFieldsValue({ session: "", enabled: true });
     setModalOpen(true);
   }
 
@@ -65,7 +64,6 @@ export default function SubscriptionsView() {
     setEditing(record);
     form.setFieldsValue({
       session: record.session,
-      note: record.note,
       enabled: record.enabled,
     });
     setModalOpen(true);
@@ -96,7 +94,6 @@ export default function SubscriptionsView() {
     try {
       await apiPost(`subscriptions/${record.id}/update`, {
         session: record.session,
-        note: record.note,
         enabled: checked,
       });
       setItems((prev) =>
@@ -126,15 +123,16 @@ export default function SubscriptionsView() {
       dataIndex: "display_name",
       width: 360,
       render: (_: string, record: Subscription) => (
-        <Space direction="vertical" size={0}>
-          <Typography.Text strong>{record.display_name || record.session}</Typography.Text>
+        <Space orientation="vertical" size={0}>
+          {record.display_name && record.display_name !== record.session && (
+            <Typography.Text strong>{record.display_name}</Typography.Text>
+          )}
           <Typography.Text className="session-id" type="secondary" copyable>
             {record.session}
           </Typography.Text>
         </Space>
       ),
     },
-    { title: "备注", dataIndex: "note", render: (value: string) => value || "-" },
     {
       title: "启用",
       dataIndex: "enabled",
@@ -187,7 +185,7 @@ export default function SubscriptionsView() {
           dataSource={items}
           loading={loading}
           pagination={false}
-          scroll={{ x: 1100 }}
+          scroll={{ x: 860 }}
         />
       </Card>
       <Modal
@@ -202,12 +200,9 @@ export default function SubscriptionsView() {
             label="AstrBot 会话 ID"
             name="session"
             rules={[{ required: true, message: "填完整会话 ID" }]}
-            extra="粘贴完整会话 ID，例如 napcat:GroupMessage:123456 或 lark:FriendMessage:ou_xxx。"
+            extra="粘贴完整会话 ID，例如 snowluma:GroupMessage:123456 或 lark:FriendMessage:ou_xxx。"
           >
-            <Input placeholder="实例ID:消息类型:会话ID" />
-          </Form.Item>
-          <Form.Item name="note" label="备注">
-            <Input placeholder="用于在页面上辨认这个会话" />
+            <Input maxLength={512} placeholder="实例ID:消息类型:会话ID" />
           </Form.Item>
           <Form.Item name="enabled" label="启用" valuePropName="checked">
             <Switch />

@@ -59,7 +59,7 @@ https://github.com/w1ndys/astrbot_plugin_deepseek_status
 插件详情页打开后是三个 Tab：
 
 - **概览与配置**：当前状态、未结束事件、采集时间；五项配置表单。状态只在打开、手动刷新、保存配置后请求，不自动轮询。
-- **订阅管理**：粘贴完整 AstrBot 会话 ID（形如 `实例ID:消息类型:会话ID`，例如 `napcat:GroupMessage:123456` 或 `lark:FriendMessage:ou_xxx`），填写备注与开关。列表从 AstrBot 的会话别名批量取展示名，优先级为手动别名、自动名称、会话 ID；完整会话 ID 保留在名称下方。启用开关点一下立即保存；新增/编辑/删除。
+- **订阅管理**：粘贴完整 AstrBot 会话 ID（形如 `实例ID:消息类型:会话ID`，例如 `napcat:GroupMessage:123456` 或 `lark:FriendMessage:ou_xxx`）并设置开关。“会话”列上方显示手动别名或自动名称，下方显示可复制的完整会话 ID。无名称时只显示一次 ID。页面隐藏备注，保留原有备注数据。
 - **变更记录**：按采集时间倒序分页，每页 20 条。
 
 页面跟随 AstrBot WebUI 的明暗主题切换，组件使用 antd 对应的亮色/暗色算法。

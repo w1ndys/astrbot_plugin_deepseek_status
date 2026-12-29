@@ -328,6 +328,22 @@ class SubscriptionApiTest(PluginTestCase):
         item = result["data"]["subscriptions"][0]
         self.assertEqual(item["display_name"], session)
 
+    async def test_hidden_note_survives_session_edit_and_toggle(self):
+        """页面不再提交备注，编辑地址和切换开关仍保留原值。"""
+        old = "bot:GroupMessage:123456"
+        new = "work:FriendMessage:test"
+        subscription_store.create(self.plugin.conn, old, "保留", True)
+        row = subscription_store.get_by_session(self.plugin.conn, old)
+        assert row is not None
+        self.web.request.payload = {"session": old, "enabled": False}
+        await self.plugin.page_update_subscription(str(row.id))
+        self.web.request.payload = {"session": new, "enabled": False}
+        await self.plugin.page_update_subscription(str(row.id))
+        current = subscription_store.get_by_session(self.plugin.conn, new)
+        assert current is not None
+        self.assertFalse(current.enabled)
+        self.assertEqual(current.note, "保留")
+
     async def test_update_missing_returns_404(self):
         """编辑不存在的订阅返回 404。"""
         self.web.request.payload = {"note": "x"}
